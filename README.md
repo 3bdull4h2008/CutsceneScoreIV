@@ -15,3 +15,10 @@ Modern, zero-hook, zero-FPS-impact C++17 `.asi` cutscene & mission score engine 
 ## Build (Windows x86, VS 2022 Build Tools)
 1. Run `build.bat` -> produces `build\CutsceneScoreIV.asi`.
 2. Copy `build\CutsceneScoreIV.asi` and `config\CutsceneScoreIV.ini` into `<GTAIV>\plugins\`.
+
+---
+
+## Credits & Author
+- **Author**: **Abdullah Atef (عبدالله عاطف)** — **Proud Jordanian 🇯🇴**
+- All rights reserved © Abdullah Atef. Built for the GTA IV PC modding community.
+
