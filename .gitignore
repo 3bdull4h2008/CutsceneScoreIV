@@ -1,0 +1,22 @@
+# Build artifacts & audio assets (copyright-safe & lean repo)
+build/
+**/build/
+*.asi
+*.obj
+*.exp
+*.lib
+*.pdb
+*.log
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.webm
+*.m4a
+*.ivaud
+__pycache__/
+*.pyc
+*_tmp/
+previews/
+extracted_*/
+decoded_*/
