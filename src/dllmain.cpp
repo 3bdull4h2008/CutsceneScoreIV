@@ -55,6 +55,11 @@ namespace
         int loopEndMs = 0;        // 0 = auto-computed by AutoLoopSeam
         int loopCrossfadeMs = 0;  // e.g. 3500 = 3.5s equal-power dual-voice crossfade
         bool autoLoopSeam = true; // dynamically finds best rhythmic seam in C++
+        std::string escalationTrack; // optional mission-exclusive action track when wanted hits
+        int escalationStartMs = 0;
+        float escalationVolume = 0.0f;
+        float escalationPitch = 1.0f;
+        int escalationFadeInMs = 1500;
         std::vector<VolumeKeyframe> keyframes; // optional breathing/swell keyframes (timeMs:vol)
     };
 
@@ -67,9 +72,15 @@ namespace
         bool skipLingerOnShortScene = true;
         bool muteGameMusic = true;          // mutes GTA IV radio/music while CutsceneScore plays
         bool scaleByGameMusicVolume = true; // scales MasterVolume by GTA IV's Music Volume slider (0..10)
-        float dialogueVolumeMult = 0.58f;   // subtle atmosphere behind voices during cutscenes & conversations
-        float dialogueLowPassHz = 2400.0f;  // warm vocal-pocket LPF during cutscenes & conversations
+        float dialogueVolumeMult = 0.42f;   // subtle atmosphere behind voices during cutscenes & conversations
+        float dialogueLowPassHz = 1800.0f;  // warm vocal-pocket LPF during cutscenes & conversations
         float lingerLowPassHz = 4800.0f;    // recessed in-game mix ceiling during gameplay linger
+        float evadingVolumeMult = 0.68f;    // ducking during flashing stars in escalated mission escapes
+        float evadingLowPassHz = 1200.0f;   // deep muffled LPF during flashing stars
+        float evadingPitchMult = 0.92f;
+        float escapeFadePitch = 0.90f;
+        float wastedFadePitch = 0.72f;
+        float wastedLowPassHz = 700.0f;
         bool useTrackOutro = true;          // crossfade into the track's actual ending instead of abrupt mid-bar fade
         int outroTailMs = 7000;             // target duration of musical outro tail before trailing silence
         int shortSceneThresholdMs = 3500;
@@ -101,6 +112,10 @@ namespace
     uint32_t g_offPlayerState = 0x4E8; // CPlayerInfo + 0x4E8 (3=Wasted, 4=Busted)
     float* g_pInteriorBlend = nullptr;
     const uint8_t* g_pScriptConvObj = nullptr; // IS_SCRIPTED_CONVERSATION_ONGOING singleton (+0x08 active, +0x0A paused)
+    int32_t* g_pWantedHudIdx = nullptr;
+    uintptr_t* g_ppWantedHudArr = nullptr;
+    bool g_fadeOutWasWasted = false;
+    float g_currentPitch = 1.0f;
     bool g_gameMusicMutedByUs = false;
     int32_t g_savedGameMusicVol = -1;
     int32_t g_targetGameMusicVol = -1;
@@ -351,6 +366,12 @@ namespace
             if (s.count("dialoguevolumemult")) newSettings.dialogueVolumeMult = std::clamp(std::strtof(s["dialoguevolumemult"].c_str(), nullptr), 0.15f, 1.0f);
             if (s.count("dialoguelowpasshz")) newSettings.dialogueLowPassHz = std::clamp(std::strtof(s["dialoguelowpasshz"].c_str(), nullptr), 600.0f, 18000.0f);
             if (s.count("lingerlowpasshz")) newSettings.lingerLowPassHz = std::clamp(std::strtof(s["lingerlowpasshz"].c_str(), nullptr), 1200.0f, 18000.0f);
+            if (s.count("evadingvolumemult")) newSettings.evadingVolumeMult = std::clamp(std::strtof(s["evadingvolumemult"].c_str(), nullptr), 0.20f, 1.0f);
+            if (s.count("evadinglowpasshz")) newSettings.evadingLowPassHz = std::clamp(std::strtof(s["evadinglowpasshz"].c_str(), nullptr), 400.0f, 16000.0f);
+            if (s.count("evadingpitchmult")) newSettings.evadingPitchMult = std::clamp(std::strtof(s["evadingpitchmult"].c_str(), nullptr), 0.75f, 1.05f);
+            if (s.count("escapefadepitch")) newSettings.escapeFadePitch = std::clamp(std::strtof(s["escapefadepitch"].c_str(), nullptr), 0.70f, 1.05f);
+            if (s.count("wastedfadepitch")) newSettings.wastedFadePitch = std::clamp(std::strtof(s["wastedfadepitch"].c_str(), nullptr), 0.55f, 1.0f);
+            if (s.count("wastedlowpasshz")) newSettings.wastedLowPassHz = std::clamp(std::strtof(s["wastedlowpasshz"].c_str(), nullptr), 300.0f, 4000.0f);
             if (s.count("usetrackoutro")) newSettings.useTrackOutro = ParseBool(s["usetrackoutro"], true);
             if (s.count("outrotailms")) newSettings.outroTailMs = std::clamp(std::atoi(s["outrotailms"].c_str()), 2500, 18000);
             if (s.count("shortscenethresholdms")) newSettings.shortSceneThresholdMs = std::clamp(std::atoi(s["shortscenethresholdms"].c_str()), 500, 15000);
@@ -413,6 +434,15 @@ namespace
                 cue.loopEndMs = 0;
             }
             if (kv.count("autoloopseam")) cue.autoLoopSeam = ParseBool(kv.at("autoloopseam"), true);
+            if (kv.count("escalationtrack")) cue.escalationTrack = ResolvePath(kv.at("escalationtrack"));
+            if (kv.count("escalationstartms")) cue.escalationStartMs = std::max(0, std::atoi(kv.at("escalationstartms").c_str()));
+            if (kv.count("escalationvolume")) cue.escalationVolume = std::clamp(std::strtof(kv.at("escalationvolume").c_str(), nullptr), 0.0f, 1.0f);
+            if (kv.count("escalationpitch"))
+            {
+                float ep = std::strtof(kv.at("escalationpitch").c_str(), nullptr);
+                cue.escalationPitch = (ep > 0.0f) ? std::clamp(ep, 0.65f, 1.25f) : 1.0f;
+            }
+            if (kv.count("escalationfadeinms")) cue.escalationFadeInMs = std::clamp(std::atoi(kv.at("escalationfadeinms").c_str()), 200, 15000);
             if (kv.count("mutegamemusic")) cue.muteGameMusic = ParseBool(kv.at("mutegamemusic"), true);
             if (kv.count("volumekeyframes"))
             {
@@ -884,6 +914,8 @@ namespace
 
         ma_sound_set_looping(&g_sound, (cue.loop && !(cue.loopCrossfadeMs > 0 && g_soundBLoaded)) ? MA_TRUE : MA_FALSE);
         float initPitch = std::clamp(cue.pitch, 0.65f, 1.25f);
+        g_currentPitch = initPitch;
+        g_fadeOutWasWasted = false;
         ma_sound_set_pitch(&g_sound, initPitch);
         if (g_soundBLoaded) ma_sound_set_pitch(&g_soundB, initPitch);
         float targetVol = std::clamp(cue.volume * masterVol, 0.0f, 1.0f);
@@ -1095,6 +1127,14 @@ namespace
             if (!g_pScriptConvObj)
                 if (auto* p = FindPattern("B9 ? ? ? ? E8 ? ? ? ? 84 C0 74 11 B9 ? ? ? ? E8 ? ? ? ? 84 C0 75 03 B0 01 C3 32 C0 C3"))
                     g_pScriptConvObj = *reinterpret_cast<const uint8_t* const*>(p + 1);
+            if (!g_pWantedHudIdx || !g_ppWantedHudArr)
+            {
+                if (auto* p = FindPattern("8B 0D ? ? ? ? 53 8B 0C 8D ? ? ? ? 32 DB"))
+                {
+                    g_pWantedHudIdx = *reinterpret_cast<int32_t**>(p + 2);
+                    g_ppWantedHudArr = *reinterpret_cast<uintptr_t**>(p + 10);
+                }
+            }
             if (g_pszCutsceneName && g_pCutsceneState && g_pMenuActive)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1129,6 +1169,9 @@ namespace
         bool interiorExitPending = false;
         bool wasScriptedConv = false;
         bool handoffToWanted = false;
+        bool escalated = false;
+        bool escWantedClearing = false;
+        clock::time_point escWantedClearTime{};
         clock::time_point interiorExitSince{};
         clock::time_point lingerStart{};
         clock::time_point pausedAt{};
@@ -1184,13 +1227,15 @@ namespace
             bool isLoading = SafeRead(g_pLoadscreenShown, loadFlag) && (loadFlag != 0);
 
             // Cleanly cancel any active linger/cue if player loads a savegame / hits loading screen
-            if (isLoading && (lingering || cuePlaying || fadingOut || cuePending))
+            if (isLoading && (lingering || cuePlaying || fadingOut || cuePending || escalated))
             {
                 LogLine("LOADING SCREEN DETECTED -> Cleanly stopping active cue/linger.");
                 UnloadSound();
                 cuePending = false;
                 cuePlaying = false;
                 lingering = false;
+                escalated = false;
+                escWantedClearing = false;
                 fadingOut = false;
                 activeName.clear();
             }
@@ -1236,6 +1281,19 @@ namespace
                 SafeRead(g_pRadioStationRaw, rawStation);
             }
             bool radioOn = (rawStation >= 0 && rawStation < 0x18 && rawStation != 0x10);
+            bool wantedFlashing = false;
+            if (curWanted >= 1 && g_pWantedHudIdx && g_ppWantedHudArr)
+            {
+                int32_t widx = -1;
+                uintptr_t hudObj = 0;
+                uint32_t flashFlag = 0;
+                if (SafeRead(g_pWantedHudIdx, widx) && widx >= 0 && widx < 32 &&
+                    SafeRead(g_ppWantedHudArr + widx, hudObj) && hudObj >= 0x10000 &&
+                    SafeRead(reinterpret_cast<const uint32_t*>(hudObj + 0x5C), flashFlag))
+                {
+                    wantedFlashing = (flashFlag != 0);
+                }
+            }
             uint8_t convAct = 0, convPau = 0;
             bool isScriptedConv = g_pScriptConvObj &&
                 SafeRead(g_pScriptConvObj + 0x08, convAct) && convAct != 0 &&
@@ -1324,6 +1382,8 @@ namespace
                 if (g_soundLoaded)
                 {
                     lingering = false;
+                    escalated = false;
+                    escWantedClearing = false;
                     interiorExitPending = false;
                     handoffToWanted = false;
                     if (!g_outroActive && !fadingOut)
@@ -1521,10 +1581,12 @@ namespace
             }
 
             // Slow-bloom cinema Ease-In (imperceptible whisper start -> gradual bloom)
-            // Ducks smoothly during BOTH cutscenes AND in-gameplay scripted conversations
+            // Ducks smoothly during cutscenes, in-gameplay scripted conversations, AND flashing-stars evasion
             bool dialogueActive = isActive || isScriptedConv;
+            bool isEscEvading = escalated && wantedFlashing;
             float dialogueScale = dialogueActive ? settings.dialogueVolumeMult : 1.0f;
-            float liveTargetVol = std::clamp(activeCue.volume * GetEffectiveMasterVolume(settings) * dialogueScale, 0.0f, 1.0f);
+            float evadeScale = isEscEvading ? settings.evadingVolumeMult : 1.0f;
+            float liveTargetVol = std::clamp(activeCue.volume * GetEffectiveMasterVolume(settings) * dialogueScale * evadeScale, 0.0f, 1.0f);
 
             if (g_fadeInActive && !shouldPause && !g_fadeOutActive)
             {
@@ -1543,11 +1605,13 @@ namespace
                 SetVoiceVol(g_activeVoice, nextV);
             }
 
-            // Dynamic vocal-pocket LPF: warm behind cutscene & in-gameplay dialogue, gently opens otherwise
+            // Dynamic vocal-pocket & evading LPF
             if (g_lpfReady && cuePlaying && !shouldPause && !g_fadeOutActive)
             {
                 float cueCap = (activeCue.lowPassHz >= 200.0f) ? activeCue.lowPassHz : settings.lingerLowPassHz;
                 float targetCut = dialogueActive ? std::min(cueCap, settings.dialogueLowPassHz) : cueCap;
+                if (isEscEvading)
+                    targetCut = std::min(targetCut, settings.evadingLowPassHz);
                 if (std::fabs(targetCut - g_lpfCurrentCutoff) > 35.0f)
                 {
                     g_lpfCurrentCutoff += (targetCut - g_lpfCurrentCutoff) * 0.08f;
@@ -1566,10 +1630,10 @@ namespace
                 SetVoiceVol(0, g_fadeOutStartVol[0] * easedOut);
                 SetVoiceVol(1, g_fadeOutStartVol[1] * easedOut);
 
-                if (g_lpfReady && g_fadeOutDurationMs >= 1500 && activeCue.resolveLowPassHz > 0.0f)
+                if (g_lpfReady && (g_fadeOutWasWasted || (g_fadeOutDurationMs >= 1500 && activeCue.resolveLowPassHz > 0.0f)))
                 {
                     float startCut = (activeCue.lowPassHz >= 200.0f) ? activeCue.lowPassHz : 14000.0f;
-                    float endCut = activeCue.resolveLowPassHz;
+                    float endCut = g_fadeOutWasWasted ? settings.wastedLowPassHz : activeCue.resolveLowPassHz;
                     float targetCut = endCut + (startCut - endCut) * (easedOut * easedOut);
                     if (std::fabs(targetCut - g_lpfCurrentCutoff) > 35.0f)
                     {
@@ -1578,6 +1642,13 @@ namespace
                             ma_engine_get_sample_rate(&g_engine), static_cast<double>(g_lpfCurrentCutoff), 2);
                         ma_lpf_node_reinit(&lc, &g_lpfNode);
                     }
+                }
+                if (g_fadeOutWasWasted)
+                {
+                    float targetP = settings.wastedFadePitch;
+                    g_currentPitch += (targetP - g_currentPitch) * 0.08f;
+                    if (g_soundLoaded) ma_sound_set_pitch(&g_sound, g_currentPitch);
+                    if (g_soundBLoaded) ma_sound_set_pitch(&g_soundB, g_currentPitch);
                 }
                 if (p >= 1.0f) g_fadeOutActive = false;
             }
@@ -1642,6 +1713,21 @@ namespace
                             LogLine("EQUAL-POWER CROSSFADE LOOP -> voice " + std::to_string(g_activeVoice) + " (" + std::to_string(activeCue.loopCrossfadeMs) + "ms)");
                         }
                     }
+                }
+            }
+
+            // Dynamic Pitch for Escalation Evading / Outro Relief
+            if (settings.enabled && cuePlaying && !fadingOut && !shouldPause && g_soundLoaded && (escalated || g_outroActive))
+            {
+                float targetP = activeCue.pitch;
+                if (g_outroActive) targetP = std::min(targetP, settings.escapeFadePitch);
+                else if (isEscEvading) targetP *= settings.evadingPitchMult;
+                targetP = std::clamp(targetP, 0.65f, 1.25f);
+                if (std::fabs(targetP - g_currentPitch) > 0.002f)
+                {
+                    g_currentPitch += (targetP - g_currentPitch) * 0.04f;
+                    ma_sound_set_pitch(&g_sound, g_currentPitch);
+                    if (g_soundBLoaded) ma_sound_set_pitch(&g_soundB, g_currentPitch);
                 }
             }
 
@@ -1757,20 +1843,90 @@ namespace
                     lingering = false;
                     interiorExitPending = false;
                     bool isWantedTrig = (triggerReason.rfind("WANTED", 0) == 0);
-                    bool wantOutro = !isWastedOrBusted && !isWantedTrig;
-                    if (wantOutro && TryStartOutroResolve(activeCue, settings, now))
+                    if (isWantedTrig && !activeCue.escalationTrack.empty())
                     {
-                        LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> TRACK OUTRO");
+                        // Mission-exclusive Heist/Combat Escalation Score (stays in Priority 1 until police are escaped)
+                        CueConfig escCue = activeCue;
+                        escCue.trackPath = activeCue.escalationTrack;
+                        escCue.trackStartMs = activeCue.escalationStartMs;
+                        escCue.volume = (activeCue.escalationVolume > 0.0f) ? activeCue.escalationVolume : activeCue.volume;
+                        escCue.pitch = activeCue.escalationPitch;
+                        escCue.endPitch = 0.0f;
+                        escCue.fadeInMs = activeCue.escalationFadeInMs;
+                        escCue.loop = true;
+                        escCue.loopStartMs = activeCue.escalationStartMs;
+                        escCue.loopEndMs = 0;
+                        escCue.loopCrossfadeMs = 3500;
+                        escCue.autoLoopSeam = true;
+                        escCue.lowPassHz = 0.0f;
+                        activeCue = escCue;
+                        float effMaster = GetEffectiveMasterVolume(settings);
+                        cuePlaying = StartCueTrack(activeCue, effMaster, false);
+                        escalated = cuePlaying;
+                        escWantedClearing = false;
+                        LogLine("MISSION ESCALATION [" + triggerReason + "] -> " + activeCue.trackPath + " (startMs=" + std::to_string(activeCue.trackStartMs) + ")");
                     }
                     else
                     {
-                        if (isWantedTrig) handoffToWanted = true;
-                        int outMs = isWastedOrBusted ? 1200 : (isWantedTrig ? 2200 : activeCue.fadeOutMs);
-                        FadeOutCurrent(outMs);
-                        fadingOut = true;
-                        fadeOutEnd = now + std::chrono::milliseconds(outMs + 100);
-                        LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> RESOLVE FADE (" + std::to_string(outMs) + "ms)");
+                        bool wantOutro = !isWastedOrBusted && !isWantedTrig;
+                        if (wantOutro && TryStartOutroResolve(activeCue, settings, now))
+                        {
+                            LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> TRACK OUTRO");
+                        }
+                        else
+                        {
+                            if (isWantedTrig) handoffToWanted = true;
+                            g_fadeOutWasWasted = isWastedOrBusted;
+                            int outMs = isWastedOrBusted ? 1500 : (isWantedTrig ? 2200 : activeCue.fadeOutMs);
+                            FadeOutCurrent(outMs);
+                            fadingOut = true;
+                            fadeOutEnd = now + std::chrono::milliseconds(outMs + 100);
+                            LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> RESOLVE FADE (" + std::to_string(outMs) + "ms)");
+                        }
                     }
+                }
+            }
+
+            // Monitor Mission Escalation (keeps mission combat score active until police are escaped or Wasted)
+            if (escalated && !shouldPause)
+            {
+                if (isWastedOrBusted)
+                {
+                    escalated = false;
+                    escWantedClearing = false;
+                    g_fadeOutWasWasted = true;
+                    FadeOutCurrent(1500);
+                    fadingOut = true;
+                    fadeOutEnd = now + std::chrono::milliseconds(1600);
+                    LogLine("MISSION ESCALATION [WASTED/BUSTED] -> SLOW FADE (1500ms)");
+                }
+                else if (curWanted == 0)
+                {
+                    if (!escWantedClearing)
+                    {
+                        escWantedClearing = true;
+                        escWantedClearTime = now;
+                    }
+                    else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - escWantedClearTime).count() >= 1800)
+                    {
+                        escalated = false;
+                        escWantedClearing = false;
+                        if (TryStartOutroResolve(activeCue, settings, now))
+                        {
+                            LogLine("MISSION ESCALATION [ESCAPED] -> REAL TRACK OUTRO");
+                        }
+                        else
+                        {
+                            FadeOutCurrent(4000);
+                            fadingOut = true;
+                            fadeOutEnd = now + std::chrono::milliseconds(4100);
+                            LogLine("MISSION ESCALATION [ESCAPED] -> FADE OUT (4000ms)");
+                        }
+                    }
+                }
+                else
+                {
+                    escWantedClearing = false;
                 }
             }
 
@@ -1867,7 +2023,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 2.25 loaded");
+        LogLine("CutsceneScoreIV 3.0 loaded");
         LoadConfig();
 
         g_running.store(true);
