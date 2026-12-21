@@ -67,9 +67,11 @@ namespace
         bool skipLingerOnShortScene = true;
         bool muteGameMusic = true;          // mutes GTA IV radio/music while CutsceneScore plays
         bool scaleByGameMusicVolume = true; // scales MasterVolume by GTA IV's Music Volume slider (0..10)
-        float dialogueVolumeMult = 0.58f;   // subtle atmosphere behind voices during active cutscenes
-        float dialogueLowPassHz = 2400.0f;  // warm vocal-pocket LPF during cutscenes (opens in gameplay linger)
+        float dialogueVolumeMult = 0.58f;   // subtle atmosphere behind voices during cutscenes & conversations
+        float dialogueLowPassHz = 2400.0f;  // warm vocal-pocket LPF during cutscenes & conversations
         float lingerLowPassHz = 4800.0f;    // recessed in-game mix ceiling during gameplay linger
+        bool useTrackOutro = true;          // crossfade into the track's actual ending instead of abrupt mid-bar fade
+        int outroTailMs = 7000;             // target duration of musical outro tail before trailing silence
         int shortSceneThresholdMs = 3500;
         int reloadKey = VK_F9;
         int toggleKey = VK_F10;
@@ -98,6 +100,7 @@ namespace
     uint32_t g_offWantedLevel = 0x3F4; // *(pPed + 0x228) + 0x3F4
     uint32_t g_offPlayerState = 0x4E8; // CPlayerInfo + 0x4E8 (3=Wasted, 4=Busted)
     float* g_pInteriorBlend = nullptr;
+    const uint8_t* g_pScriptConvObj = nullptr; // IS_SCRIPTED_CONVERSATION_ONGOING singleton (+0x08 active, +0x0A paused)
     bool g_gameMusicMutedByUs = false;
     int32_t g_savedGameMusicVol = -1;
     int32_t g_targetGameMusicVol = -1;
@@ -106,6 +109,8 @@ namespace
     bool g_userOverrodeRadio = false;
     bool g_wasInVeh = false;
     std::chrono::steady_clock::time_point g_radioGraceUntil{};
+    bool g_radioSecondOffPending = false;
+    std::chrono::steady_clock::time_point g_radioSecondOffAt{};
 
     void TurnOffCarRadioOnce()
     {
@@ -141,10 +146,21 @@ namespace
     int g_xfadeDurationMs = 3000;
     float g_xfadeFromVol = 0.2f;
     float g_xfadeTargetVol = 0.2f;
+    struct TrackAnalysis
+    {
+        bool valid = false;
+        int totalMs = 0;
+        int trimStartMs = 0;
+        int audioEndMs = 0;
+    };
+
     ma_lpf_node g_lpfNode{};
     bool g_lpfReady = false;
     float g_lpfCurrentCutoff = 18000.0f;
     std::unordered_map<std::string, int> g_autoSeamCache; // trackPath|startMs|xfadeMs -> computed loopEndMs
+    std::unordered_map<std::string, TrackAnalysis> g_trackAnalysisCache;
+    bool g_outroActive = false;
+    int g_outroEndMs = 0;
 
     std::string ToLower(std::string s)
     {
@@ -335,6 +351,8 @@ namespace
             if (s.count("dialoguevolumemult")) newSettings.dialogueVolumeMult = std::clamp(std::strtof(s["dialoguevolumemult"].c_str(), nullptr), 0.15f, 1.0f);
             if (s.count("dialoguelowpasshz")) newSettings.dialogueLowPassHz = std::clamp(std::strtof(s["dialoguelowpasshz"].c_str(), nullptr), 600.0f, 18000.0f);
             if (s.count("lingerlowpasshz")) newSettings.lingerLowPassHz = std::clamp(std::strtof(s["lingerlowpasshz"].c_str(), nullptr), 1200.0f, 18000.0f);
+            if (s.count("usetrackoutro")) newSettings.useTrackOutro = ParseBool(s["usetrackoutro"], true);
+            if (s.count("outrotailms")) newSettings.outroTailMs = std::clamp(std::atoi(s["outrotailms"].c_str()), 2500, 18000);
             if (s.count("shortscenethresholdms")) newSettings.shortSceneThresholdMs = std::clamp(std::atoi(s["shortscenethresholdms"].c_str()), 500, 15000);
             if (s.count("pollms")) newSettings.pollMs = std::clamp(std::atoi(s["pollms"].c_str()), 16, 200);
         }
@@ -572,6 +590,60 @@ namespace
         return bestEndMs;
     }
 
+    // Analyzes start and end of an audio file to trim leading silence and find the real musical ending
+    TrackAnalysis AnalyzeTrackEndpoints(const std::string& path)
+    {
+        if (auto it = g_trackAnalysisCache.find(path); it != g_trackAnalysisCache.end())
+            return it->second;
+
+        TrackAnalysis res{};
+        ma_decoder_config dcfg = ma_decoder_config_init(ma_format_f32, 1, 22050);
+        ma_decoder dec{};
+        if (ma_decoder_init_file(path.c_str(), &dcfg, &dec) != MA_SUCCESS)
+            return res;
+
+        constexpr ma_uint32 hopFrames = 1102; // ~50ms at 22050 Hz
+        std::vector<float> buf(hopFrames);
+        std::vector<float> env;
+        env.reserve(4096);
+
+        while (true)
+        {
+            ma_uint64 read = 0;
+            ma_result r = ma_decoder_read_pcm_frames(&dec, buf.data(), hopFrames, &read);
+            if (read == 0) break;
+            double sq = 0.0;
+            for (ma_uint64 i = 0; i < read; ++i)
+                sq += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
+            env.push_back(static_cast<float>(std::sqrt(sq / static_cast<double>(read))));
+            if (r != MA_SUCCESS || read < hopFrames) break;
+        }
+        ma_decoder_uninit(&dec);
+
+        int nHops = static_cast<int>(env.size());
+        if (nHops < 40) return res;
+
+        float peak = 0.0f;
+        for (float v : env) peak = std::max(peak, v);
+        if (peak < 1e-5f) return res;
+
+        float thresh = peak * 0.008f; // ~ -42 dB relative to peak
+        int firstH = 0;
+        while (firstH < nHops && env[firstH] < thresh) ++firstH;
+        int lastH = nHops - 1;
+        while (lastH > firstH && env[lastH] < thresh) --lastH;
+
+        res.valid = true;
+        res.totalMs = nHops * 50;
+        res.trimStartMs = (firstH > 3) ? (firstH - 1) * 50 : 0; // only trim if >150ms leading silence
+        res.audioEndMs = std::min(res.totalMs, (lastH + 5) * 50); // +250ms natural decay tail
+        g_trackAnalysisCache[path] = res;
+        LogLine("TRACK ANALYSIS: " + path + " total=" + std::to_string(res.totalMs) +
+                "ms trimStart=" + std::to_string(res.trimStartMs) +
+                "ms audioEnd=" + std::to_string(res.audioEndMs) + "ms");
+        return res;
+    }
+
     ma_sound* ActiveSound() { return (g_activeVoice == 0) ? (g_soundLoaded ? &g_sound : nullptr) : (g_soundBLoaded ? &g_soundB : nullptr); }
     ma_sound* InactiveSound() { return (g_activeVoice == 0) ? (g_soundBLoaded ? &g_soundB : nullptr) : (g_soundLoaded ? &g_sound : nullptr); }
 
@@ -725,6 +797,8 @@ namespace
         g_xfadeActive = false;
         g_fadeInActive = false;
         g_fadeOutActive = false;
+        g_outroActive = false;
+        g_outroEndMs = 0;
         g_voiceVol[0] = 0.0f;
         g_voiceVol[1] = 0.0f;
         if (g_lpfReady)
@@ -749,8 +823,8 @@ namespace
         g_activeVoice = 0;
         g_xfadeActive = false;
 
-        bool useCrossfadeLoop = cue.loop && cue.loopCrossfadeMs > 0;
-        if (useCrossfadeLoop)
+        bool needSecondaryVoice = (cue.loop && cue.loopCrossfadeMs > 0) || g_settings.useTrackOutro;
+        if (needSecondaryVoice)
         {
             if (ma_sound_init_from_file(&g_engine, cue.trackPath.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &g_soundB) == MA_SUCCESS)
             {
@@ -785,13 +859,20 @@ namespace
                 ma_node_attach_output_bus(&g_soundB, 0, &g_lpfNode, 0);
         }
 
-        // Seek inside track safely (clamped to track length against bad INI TrackStartMs)
-        if (cue.trackStartMs > 0)
+        // Seek inside track safely (trim leading silence if TrackStartMs == 0 and UseTrackOutro enabled)
+        int effectiveStartMs = cue.trackStartMs;
+        if (effectiveStartMs == 0 && g_settings.useTrackOutro)
+        {
+            TrackAnalysis ta = AnalyzeTrackEndpoints(cue.trackPath);
+            if (ta.valid && ta.trimStartMs > 0)
+                effectiveStartMs = ta.trimStartMs;
+        }
+        if (effectiveStartMs > 0)
         {
             ma_uint32 sr = ma_engine_get_sample_rate(&g_engine);
             ma_uint64 totalFrames = 0;
             ma_sound_get_length_in_pcm_frames(&g_sound, &totalFrames);
-            ma_uint64 pcmFrame = (static_cast<ma_uint64>(cue.trackStartMs) * sr) / 1000ULL;
+            ma_uint64 pcmFrame = (static_cast<ma_uint64>(effectiveStartMs) * sr) / 1000ULL;
             if (totalFrames > 0 && pcmFrame >= totalFrames)
             {
                 LogLine("WARN: TrackStartMs exceeds track length in [" + cue.section + "], clamping to 0");
@@ -801,7 +882,7 @@ namespace
                 ma_sound_seek_to_pcm_frame(&g_sound, pcmFrame);
         }
 
-        ma_sound_set_looping(&g_sound, (cue.loop && !g_soundBLoaded) ? MA_TRUE : MA_FALSE);
+        ma_sound_set_looping(&g_sound, (cue.loop && !(cue.loopCrossfadeMs > 0 && g_soundBLoaded)) ? MA_TRUE : MA_FALSE);
         float initPitch = std::clamp(cue.pitch, 0.65f, 1.25f);
         ma_sound_set_pitch(&g_sound, initPitch);
         if (g_soundBLoaded) ma_sound_set_pitch(&g_soundB, initPitch);
@@ -852,6 +933,7 @@ namespace
     {
         g_fadeInActive = false;
         g_xfadeActive = false;
+        g_outroActive = false;
         if (fadeOutMs <= 0)
         {
             SetVoiceVol(0, 0.0f);
@@ -865,6 +947,66 @@ namespace
         g_fadeOutDurationMs = fadeOutMs;
         g_fadeOutStartVol[0] = g_voiceVol[0];
         g_fadeOutStartVol[1] = g_voiceVol[1];
+    }
+
+    // Crossfades into the track's actual musical ending instead of an abrupt mid-bar fade-out.
+    // Returns true if outro resolve started (caller should not call FadeOutCurrent).
+    bool TryStartOutroResolve(const CueConfig& cue, const Settings& settings, std::chrono::steady_clock::time_point now)
+    {
+        if (!settings.useTrackOutro || !g_soundLoaded) return false;
+        TrackAnalysis ta = AnalyzeTrackEndpoints(cue.trackPath);
+        if (!ta.valid || ta.totalMs < 12000) return false;
+
+        int tailMs = std::clamp(settings.outroTailMs, 2500, ta.audioEndMs / 2);
+        int outroStartMs = std::max(ta.trimStartMs, ta.audioEndMs - tailMs);
+        if (ta.audioEndMs - outroStartMs < 2500) return false;
+
+        ma_sound* cur = ActiveSound();
+        if (!cur) return false;
+
+        ma_uint32 sr = ma_engine_get_sample_rate(&g_engine);
+        ma_uint64 curFrames = 0;
+        ma_sound_get_cursor_in_pcm_frames(cur, &curFrames);
+        int curMs = (sr > 0) ? static_cast<int>((curFrames * 1000ULL) / sr) : 0;
+
+        // If already inside the outro region, simply disable looping and let it resolve naturally
+        if (curMs >= outroStartMs && curMs < ta.audioEndMs - 800)
+        {
+            ma_sound_set_looping(cur, MA_FALSE);
+            g_fadeInActive = false;
+            g_xfadeActive = false;
+            g_outroActive = true;
+            g_outroEndMs = ta.audioEndMs;
+            LogLine("OUTRO RESOLVE: already in outro (" + std::to_string(curMs) + "ms -> " + std::to_string(ta.audioEndMs) + "ms)");
+            return true;
+        }
+
+        ma_sound* next = InactiveSound();
+        if (!next) return false;
+
+        ma_uint64 outroFrame = (static_cast<ma_uint64>(outroStartMs) * sr) / 1000ULL;
+        ma_sound_stop(next);
+        ma_sound_set_looping(next, MA_FALSE);
+        ma_sound_seek_to_pcm_frame(next, outroFrame);
+
+        float curPitch = ma_sound_get_pitch(cur);
+        ma_sound_set_pitch(next, curPitch);
+
+        g_fadeInActive = false;
+        g_xfadeFromVol = g_voiceVol[g_activeVoice];
+        g_xfadeTargetVol = std::max(0.05f, g_voiceVol[g_activeVoice]);
+        g_xfadeDurationMs = 1800;
+        g_xfadeStart = now;
+        g_xfadeActive = true;
+
+        int nextIdx = (g_activeVoice == 0) ? 1 : 0;
+        SetVoiceVol(nextIdx, 0.0f);
+        ma_sound_start(next);
+        g_activeVoice = nextIdx;
+        g_outroActive = true;
+        g_outroEndMs = ta.audioEndMs;
+        LogLine("OUTRO RESOLVE: crossfading into track ending (" + std::to_string(outroStartMs) + "ms -> " + std::to_string(ta.audioEndMs) + "ms)");
+        return true;
     }
 
     void PauseAllVoices(bool pause)
@@ -950,6 +1092,9 @@ namespace
             if (!g_pInteriorBlend)
                 if (auto* p = FindPattern("F3 0F 11 05 ? ? ? ? F3 0F 10 4F"))
                     g_pInteriorBlend = *reinterpret_cast<float**>(p + 4);
+            if (!g_pScriptConvObj)
+                if (auto* p = FindPattern("B9 ? ? ? ? E8 ? ? ? ? 84 C0 74 11 B9 ? ? ? ? E8 ? ? ? ? 84 C0 75 03 B0 01 C3 32 C0 C3"))
+                    g_pScriptConvObj = *reinterpret_cast<const uint8_t* const*>(p + 1);
             if (g_pszCutsceneName && g_pCutsceneState && g_pMenuActive)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -959,6 +1104,7 @@ namespace
                 " cutsceneState=" + (g_pCutsceneState ? "OK" : "MISS") +
                 " menuActive=" + (g_pMenuActive ? "OK" : "MISS") +
                 " timePassed=" + (g_pTimePassed ? "OK" : "MISS") +
+                " scriptConv=" + (g_pScriptConvObj ? "OK" : "MISS") +
                 " musicVolPref=" + (g_pMusicVolumePref ? "OK" : "MISS"));
 
         bool wasActive = false;
@@ -980,6 +1126,9 @@ namespace
 
         bool lingerSawInterior = false;
         bool lingerSawInVeh = false;
+        bool interiorExitPending = false;
+        bool wasScriptedConv = false;
+        clock::time_point interiorExitSince{};
         clock::time_point lingerStart{};
         clock::time_point pausedAt{};
 
@@ -1086,10 +1235,21 @@ namespace
                 SafeRead(g_pRadioStationRaw, rawStation);
             }
             bool radioOn = (rawStation >= 0 && rawStation < 0x18 && rawStation != 0x10);
+            uint8_t convAct = 0, convPau = 0;
+            bool isScriptedConv = g_pScriptConvObj &&
+                SafeRead(g_pScriptConvObj + 0x08, convAct) && convAct != 0 &&
+                (!SafeRead(g_pScriptConvObj + 0x0A, convPau) || convPau == 0);
+            if (isScriptedConv != wasScriptedConv)
+            {
+                if (settings.logCutscenes && (cuePlaying || lingering))
+                    LogLine(std::string("SCRIPTED CONVERSATION -> ") + (isScriptedConv ? "ducking score" : "restoring score"));
+                wasScriptedConv = isScriptedConv;
+            }
             auto nowCheck = clock::now();
             if (!lingering)
             {
                 g_userOverrodeRadio = false;
+                g_radioSecondOffPending = false;
                 g_wasInVeh = inVeh;
             }
             else if (!inVeh)
@@ -1099,6 +1259,7 @@ namespace
                     g_userOverrodeRadio = false;
                     LogLine("EXITED VEHICLE -> Resuming mission linger score.");
                 }
+                g_radioSecondOffPending = false;
                 g_wasInVeh = false;
             }
             else
@@ -1110,21 +1271,32 @@ namespace
                     if (settings.muteGameMusic && activeCue.muteGameMusic)
                     {
                         TurnOffCarRadioOnce();
-                        g_radioGraceUntil = nowCheck + std::chrono::milliseconds(1400);
-                        LogLine("ENTERED VEHICLE DURING LINGER -> Car radio set to OFF (wheel stays 100% unlocked!).");
+                        g_radioSecondOffPending = true;
+                        g_radioSecondOffAt = nowCheck + std::chrono::milliseconds(1100);
+                        g_radioGraceUntil = nowCheck + std::chrono::milliseconds(2200);
+                        LogLine("ENTERED VEHICLE DURING LINGER -> Car radio set to OFF (2-stage boot guard, wheel unlocked).");
                     }
                 }
-                else if (nowCheck >= g_radioGraceUntil)
+                else
                 {
-                    if (radioOn && !g_userOverrodeRadio)
+                    if (g_radioSecondOffPending && nowCheck >= g_radioSecondOffAt)
                     {
-                        g_userOverrodeRadio = true;
-                        LogLine("PLAYER TUNED RADIO -> Yielding mission linger score.");
+                        g_radioSecondOffPending = false;
+                        if (settings.muteGameMusic && activeCue.muteGameMusic)
+                            TurnOffCarRadioOnce();
                     }
-                    else if (!radioOn && g_userOverrodeRadio)
+                    if (nowCheck >= g_radioGraceUntil)
                     {
-                        g_userOverrodeRadio = false;
-                        LogLine("PLAYER TURNED RADIO OFF -> Resuming mission linger score.");
+                        if (radioOn && !g_userOverrodeRadio)
+                        {
+                            g_userOverrodeRadio = true;
+                            LogLine("PLAYER TUNED RADIO -> Yielding mission linger score.");
+                        }
+                        else if (!radioOn && g_userOverrodeRadio)
+                        {
+                            g_userOverrodeRadio = false;
+                            LogLine("PLAYER TURNED RADIO OFF -> Resuming mission linger score.");
+                        }
                     }
                 }
             }
@@ -1206,7 +1378,9 @@ namespace
                         if (inVeh && settings.muteGameMusic && activeCue.muteGameMusic)
                         {
                             TurnOffCarRadioOnce();
-                            g_radioGraceUntil = now + std::chrono::milliseconds(1400);
+                            g_radioSecondOffPending = true;
+                            g_radioSecondOffAt = now + std::chrono::milliseconds(1100);
+                            g_radioGraceUntil = now + std::chrono::milliseconds(2200);
                         }
                     }
                 }
@@ -1223,6 +1397,7 @@ namespace
                         lingerStart = now;
                         lingerSawInterior = (curInterior > 0.35f);
                         lingerSawInVeh = inVeh;
+                        interiorExitPending = false;
                         int capMs = (activeCue.lingerAfterEndMs > 0) ? activeCue.lingerAfterEndMs : 3600000;
                         lingerEnd = now + std::chrono::milliseconds(capMs);
                         // Unlock PREF_MUSIC_VOLUME immediately on linger so car radio wheel works 100% natively
@@ -1239,9 +1414,12 @@ namespace
                     }
                     else
                     {
-                        FadeOutCurrent(activeCue.fadeOutMs);
-                        fadingOut = true;
-                        fadeOutEnd = now + std::chrono::milliseconds(activeCue.fadeOutMs + 100);
+                        if (!TryStartOutroResolve(activeCue, settings, now))
+                        {
+                            FadeOutCurrent(activeCue.fadeOutMs);
+                            fadingOut = true;
+                            fadeOutEnd = now + std::chrono::milliseconds(activeCue.fadeOutMs + 100);
+                        }
                     }
                 }
                 activeName.clear();
@@ -1286,7 +1464,9 @@ namespace
                     if (lingering && inVeh && !g_userOverrodeRadio && settings.muteGameMusic && activeCue.muteGameMusic)
                     {
                         TurnOffCarRadioOnce();
-                        g_radioGraceUntil = now + std::chrono::milliseconds(1400);
+                        g_radioSecondOffPending = true;
+                        g_radioSecondOffAt = now + std::chrono::milliseconds(1100);
+                        g_radioGraceUntil = now + std::chrono::milliseconds(2200);
                     }
                 }
                 wasMenuActive = menuActive;
@@ -1307,6 +1487,7 @@ namespace
                     g_xfadeStart += pauseDur;
                     lingerEnd += pauseDur;
                     lingerStart += pauseDur;
+                    interiorExitSince += pauseDur;
                     fadeOutEnd += pauseDur;
                 }
                 if (g_soundLoaded && (cuePlaying || lingering))
@@ -1330,7 +1511,9 @@ namespace
             }
 
             // Slow-bloom cinema Ease-In (imperceptible whisper start -> gradual bloom)
-            float dialogueScale = isActive ? settings.dialogueVolumeMult : 1.0f;
+            // Ducks smoothly during BOTH cutscenes AND in-gameplay scripted conversations
+            bool dialogueActive = isActive || isScriptedConv;
+            float dialogueScale = dialogueActive ? settings.dialogueVolumeMult : 1.0f;
             float liveTargetVol = std::clamp(activeCue.volume * GetEffectiveMasterVolume(settings) * dialogueScale, 0.0f, 1.0f);
 
             if (g_fadeInActive && !shouldPause && !g_fadeOutActive)
@@ -1350,11 +1533,11 @@ namespace
                 SetVoiceVol(g_activeVoice, nextV);
             }
 
-            // Dynamic vocal-pocket LPF: warm behind cutscene dialogue, gently opens during gameplay linger
+            // Dynamic vocal-pocket LPF: warm behind cutscene & in-gameplay dialogue, gently opens otherwise
             if (g_lpfReady && cuePlaying && !shouldPause && !g_fadeOutActive)
             {
                 float cueCap = (activeCue.lowPassHz >= 200.0f) ? activeCue.lowPassHz : settings.lingerLowPassHz;
-                float targetCut = isActive ? std::min(cueCap, settings.dialogueLowPassHz) : cueCap;
+                float targetCut = dialogueActive ? std::min(cueCap, settings.dialogueLowPassHz) : cueCap;
                 if (std::fabs(targetCut - g_lpfCurrentCutoff) > 35.0f)
                 {
                     g_lpfCurrentCutoff += (targetCut - g_lpfCurrentCutoff) * 0.08f;
@@ -1410,7 +1593,7 @@ namespace
             }
 
             // Dual-voice Seamless Equal-Power Crossfade Loop (with dynamic AutoLoopSeam)
-            if (settings.enabled && cuePlaying && !fadingOut && !shouldPause && !g_xfadeActive && g_soundBLoaded && activeCue.loop && activeCue.loopCrossfadeMs > 0)
+            if (settings.enabled && cuePlaying && !fadingOut && !g_outroActive && !shouldPause && !g_xfadeActive && g_soundBLoaded && activeCue.loop && activeCue.loopCrossfadeMs > 0)
             {
                 if (ma_sound* cur = ActiveSound())
                 {
@@ -1484,8 +1667,8 @@ namespace
                 }
             }
 
-            // Trigger OutPointMs fade-out (only if OutPointMs > delayMs to guard bad INI)
-            if (settings.enabled && isActive && cuePlaying && !fadingOut && !shouldPause && activeCue.outPointMs > activeCue.delayMs)
+            // Trigger OutPointMs fade-out / outro resolve (only if OutPointMs > delayMs to guard bad INI)
+            if (settings.enabled && isActive && cuePlaying && !fadingOut && !g_outroActive && !shouldPause && activeCue.outPointMs > activeCue.delayMs)
             {
                 auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
                 float timePassedSec = 0.0f;
@@ -1493,10 +1676,13 @@ namespace
                 long long effectiveMs = hasTime ? static_cast<long long>(timePassedSec * 1000.0f) : wallElapsedMs;
                 if (effectiveMs >= activeCue.outPointMs)
                 {
-                    FadeOutCurrent(activeCue.fadeOutMs);
-                    fadingOut = true;
-                    fadeOutEnd = now + std::chrono::milliseconds(activeCue.fadeOutMs + 100);
-                    LogLine("OUTPOINT REACHED -> FADE OUT (" + std::to_string(activeCue.fadeOutMs) + "ms)");
+                    if (!TryStartOutroResolve(activeCue, settings, now))
+                    {
+                        FadeOutCurrent(activeCue.fadeOutMs);
+                        fadingOut = true;
+                        fadeOutEnd = now + std::chrono::milliseconds(activeCue.fadeOutMs + 100);
+                        LogLine("OUTPOINT REACHED -> FADE OUT (" + std::to_string(activeCue.fadeOutMs) + "ms)");
+                    }
                 }
             }
 
@@ -1506,6 +1692,21 @@ namespace
                 auto lingerElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lingerStart).count();
                 if (curInterior > 0.45f) lingerSawInterior = true;
                 if (inVeh) lingerSawInVeh = true;
+
+                // Debounce exit_interior: require curInterior < 0.15 continuously for 2500ms
+                // so brief post-cutscene camera fade-in dips never trigger a false exit
+                if (lingerSawInterior && curInterior < 0.15f)
+                {
+                    if (!interiorExitPending)
+                    {
+                        interiorExitPending = true;
+                        interiorExitSince = now;
+                    }
+                }
+                else
+                {
+                    interiorExitPending = false;
+                }
 
                 bool triggerFired = false;
                 std::string triggerReason;
@@ -1523,7 +1724,8 @@ namespace
                         triggerFired = true;
                         triggerReason = "WANTED (" + std::to_string(curWanted) + "*)";
                     }
-                    else if (trig.find("exit_interior") != std::string::npos && lingerSawInterior && curInterior < 0.20f)
+                    else if (trig.find("exit_interior") != std::string::npos && interiorExitPending &&
+                             std::chrono::duration_cast<std::chrono::milliseconds>(now - interiorExitSince).count() >= 2500)
                     {
                         triggerFired = true;
                         triggerReason = "EXIT_INTERIOR";
@@ -1543,11 +1745,48 @@ namespace
                 if (triggerFired || (trig.empty() && now >= lingerEnd) || (!trig.empty() && activeCue.lingerAfterEndMs > 0 && now >= lingerEnd))
                 {
                     lingering = false;
-                    int outMs = isWastedOrBusted ? 1200 : activeCue.fadeOutMs;
-                    FadeOutCurrent(outMs);
-                    fadingOut = true;
-                    fadeOutEnd = now + std::chrono::milliseconds(outMs + 100);
-                    LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> RESOLVE FADE (" + std::to_string(outMs) + "ms)");
+                    interiorExitPending = false;
+                    bool wantOutro = !isWastedOrBusted && (triggerReason.rfind("WANTED", 0) != 0);
+                    if (wantOutro && TryStartOutroResolve(activeCue, settings, now))
+                    {
+                        LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> TRACK OUTRO");
+                    }
+                    else
+                    {
+                        int outMs = isWastedOrBusted ? 1200 : activeCue.fadeOutMs;
+                        FadeOutCurrent(outMs);
+                        fadingOut = true;
+                        fadeOutEnd = now + std::chrono::milliseconds(outMs + 100);
+                        LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> RESOLVE FADE (" + std::to_string(outMs) + "ms)");
+                    }
+                }
+            }
+
+            // Monitor Auto-Outro natural completion (with gentle 900ms safety tail at audioEndMs)
+            if (g_outroActive && !fadingOut && !shouldPause)
+            {
+                if (ma_sound* cur = ActiveSound())
+                {
+                    ma_uint64 cursor = 0;
+                    ma_sound_get_cursor_in_pcm_frames(cur, &cursor);
+                    ma_uint32 sr = ma_engine_get_sample_rate(&g_engine);
+                    int curMs = (sr > 0) ? static_cast<int>((cursor * 1000ULL) / sr) : 0;
+                    if (ma_sound_at_end(cur) || (g_outroEndMs > 0 && curMs >= g_outroEndMs))
+                    {
+                        UnloadSound();
+                        cuePlaying = false;
+                    }
+                    else if (g_outroEndMs > 900 && curMs >= g_outroEndMs - 900)
+                    {
+                        FadeOutCurrent(900);
+                        fadingOut = true;
+                        fadeOutEnd = now + std::chrono::milliseconds(950);
+                    }
+                }
+                else
+                {
+                    UnloadSound();
+                    cuePlaying = false;
                 }
             }
 
@@ -1612,7 +1851,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 2.23 loaded");
+        LogLine("CutsceneScoreIV 2.24 loaded");
         LoadConfig();
 
         g_running.store(true);
