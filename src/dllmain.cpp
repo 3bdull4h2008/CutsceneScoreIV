@@ -85,6 +85,7 @@ namespace
         bool useTrackOutro = true;          // crossfade into the track's actual ending instead of abrupt mid-bar fade
         int outroTailMs = 7000;             // target duration of musical outro tail before trailing silence
         int defaultLingerCapMs = 180000;    // universal safety cap (3 min) so no cue ever sticks forever
+        float defaultMaxLingerDistance = 80.0f; // universal spatial guard for non-driving aftermath cues
         int combatClearDelayMs = 15000;     // seconds without gunfire/wanted before escalated combat track resolves
         int shortSceneThresholdMs = 3500;
         int reloadKey = VK_F9;
@@ -379,6 +380,7 @@ namespace
             if (s.count("usetrackoutro")) newSettings.useTrackOutro = ParseBool(s["usetrackoutro"], true);
             if (s.count("outrotailms")) newSettings.outroTailMs = std::clamp(std::atoi(s["outrotailms"].c_str()), 2500, 18000);
             if (s.count("defaultlingercapms")) newSettings.defaultLingerCapMs = std::clamp(std::atoi(s["defaultlingercapms"].c_str()), 15000, 600000);
+            if (s.count("defaultmaxlingerdistance")) newSettings.defaultMaxLingerDistance = std::clamp(std::strtof(s["defaultmaxlingerdistance"].c_str(), nullptr), 0.0f, 1000.0f);
             if (s.count("combatcleardelayms")) newSettings.combatClearDelayMs = std::clamp(std::atoi(s["combatcleardelayms"].c_str()), 4000, 60000);
             if (s.count("shortscenethresholdms")) newSettings.shortSceneThresholdMs = std::clamp(std::atoi(s["shortscenethresholdms"].c_str()), 500, 15000);
             if (s.count("pollms")) newSettings.pollMs = std::clamp(std::atoi(s["pollms"].c_str()), 16, 200);
@@ -1885,12 +1887,15 @@ namespace
                 }
 
                 // Universal Spatial Zone Guard: aftermath cues auto-resolve if player leaves the scene area
-                if (!triggerFired && activeCue.maxLingerDistance > 1.0f && hasLingerOrigin && hasPlayerPos && lingerElapsedMs >= 3000)
+                bool isDriveCue = (trig.find("exit_vehicle") != std::string::npos);
+                float effMaxDist = (activeCue.maxLingerDistance > 1.0f) ? activeCue.maxLingerDistance
+                    : (isDriveCue ? 0.0f : settings.defaultMaxLingerDistance);
+                if (!triggerFired && effMaxDist > 1.0f && hasLingerOrigin && hasPlayerPos && lingerElapsedMs >= 3000)
                 {
                     float dx = playerX - lingerOriginX;
                     float dy = playerY - lingerOriginY;
                     float dist = std::sqrt(dx * dx + dy * dy);
-                    if (dist >= activeCue.maxLingerDistance)
+                    if (dist >= effMaxDist)
                     {
                         triggerFired = true;
                         triggerReason = "LEFT_AREA (" + std::to_string(static_cast<int>(dist)) + "m)";
@@ -2081,7 +2086,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 3.1 loaded");
+        LogLine("CutsceneScoreIV 3.2 loaded");
         LoadConfig();
 
         g_running.store(true);
