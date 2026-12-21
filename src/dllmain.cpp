@@ -42,7 +42,8 @@ namespace
         int fadeInMs = 2500;
         int fadeOutMs = 3500;
         int lingerAfterEndMs = 0;
-        std::string lingerUntil;  // Event-driven trigger: "wanted", "next_cutscene", "exit_interior", "enter_vehicle", "exit_vehicle"
+        std::string lingerUntil;  // Event-driven trigger: "combat", "wanted", "next_cutscene", "exit_interior", "enter_vehicle", "exit_vehicle"
+        float maxLingerDistance = 0.0f; // >0 = auto-resolve if player moves farther than this many meters from scene origin
         float lowPassHz = 0.0f;   // 0 = disabled, e.g. 2800 = warm bed behind voice
         float resolveLowPassHz = 800.0f; // 0 = disabled; >0 = warm LPF close target during FadeOut
         float pitch = 1.0f;       // 0.65..1.25 (slower = deeper emotion, faster = adrenaline build)
@@ -83,6 +84,8 @@ namespace
         float wastedLowPassHz = 700.0f;
         bool useTrackOutro = true;          // crossfade into the track's actual ending instead of abrupt mid-bar fade
         int outroTailMs = 7000;             // target duration of musical outro tail before trailing silence
+        int defaultLingerCapMs = 180000;    // universal safety cap (3 min) so no cue ever sticks forever
+        int combatClearDelayMs = 15000;     // seconds without gunfire/wanted before escalated combat track resolves
         int shortSceneThresholdMs = 3500;
         int reloadKey = VK_F9;
         int toggleKey = VK_F10;
@@ -108,6 +111,7 @@ namespace
     uintptr_t* g_ppPlayers = nullptr;
     uint32_t g_offPlayerPed = 0x598;
     uint32_t g_offInVehFlags = 0x26C;
+    uint32_t g_offPedShootFlags = 0x29C; // CPed + 0x29C, bit 0x08000000 = IS_CHAR_SHOOTING
     uint32_t g_offWantedLevel = 0x3F4; // *(pPed + 0x228) + 0x3F4
     uint32_t g_offPlayerState = 0x4E8; // CPlayerInfo + 0x4E8 (3=Wasted, 4=Busted)
     float* g_pInteriorBlend = nullptr;
@@ -374,6 +378,8 @@ namespace
             if (s.count("wastedlowpasshz")) newSettings.wastedLowPassHz = std::clamp(std::strtof(s["wastedlowpasshz"].c_str(), nullptr), 300.0f, 4000.0f);
             if (s.count("usetrackoutro")) newSettings.useTrackOutro = ParseBool(s["usetrackoutro"], true);
             if (s.count("outrotailms")) newSettings.outroTailMs = std::clamp(std::atoi(s["outrotailms"].c_str()), 2500, 18000);
+            if (s.count("defaultlingercapms")) newSettings.defaultLingerCapMs = std::clamp(std::atoi(s["defaultlingercapms"].c_str()), 15000, 600000);
+            if (s.count("combatcleardelayms")) newSettings.combatClearDelayMs = std::clamp(std::atoi(s["combatcleardelayms"].c_str()), 4000, 60000);
             if (s.count("shortscenethresholdms")) newSettings.shortSceneThresholdMs = std::clamp(std::atoi(s["shortscenethresholdms"].c_str()), 500, 15000);
             if (s.count("pollms")) newSettings.pollMs = std::clamp(std::atoi(s["pollms"].c_str()), 16, 200);
         }
@@ -411,6 +417,7 @@ namespace
             {
                 std::string lu = ToLower(Trim(kv.at("lingeruntil")));
                 bool validTrig = (lu.empty() ||
+                    lu.find("combat") != std::string::npos ||
                     lu.find("wanted") != std::string::npos ||
                     lu.find("next_cutscene") != std::string::npos ||
                     lu.find("exit_interior") != std::string::npos ||
@@ -424,6 +431,7 @@ namespace
                     if (cue.lingerAfterEndMs == 0) cue.lingerAfterEndMs = 15000;
                 }
             }
+            if (kv.count("maxlingerdistance")) cue.maxLingerDistance = std::clamp(std::strtof(kv.at("maxlingerdistance").c_str(), nullptr), 0.0f, 1000.0f);
             if (kv.count("loop")) cue.loop = ParseBool(kv.at("loop"), false);
             if (kv.count("loopstartms")) cue.loopStartMs = std::max(0, std::atoi(kv.at("loopstartms").c_str()));
             if (kv.count("loopendms")) cue.loopEndMs = std::max(0, std::atoi(kv.at("loopendms").c_str()));
@@ -1171,7 +1179,11 @@ namespace
         bool handoffToWanted = false;
         bool escalated = false;
         bool escWantedClearing = false;
+        bool escSawWanted = false;
         clock::time_point escWantedClearTime{};
+        clock::time_point escLastCombatTime{};
+        float lingerOriginX = 0.0f, lingerOriginY = 0.0f, lingerOriginZ = 0.0f;
+        bool hasLingerOrigin = false;
         clock::time_point interiorExitSince{};
         clock::time_point lingerStart{};
         clock::time_point pausedAt{};
@@ -1245,6 +1257,9 @@ namespace
             // On entering a car during linger, retune car radio to OFF (255) once so tension plays;
             // if the player manually tunes ANY station -> yield score; turn radio OFF / exit -> resume
             bool inVeh = false;
+            bool isShooting = false;
+            bool hasPlayerPos = false;
+            float playerX = 0.0f, playerY = 0.0f, playerZ = 0.0f;
             int32_t rawStation = 0x18;
             int32_t curWanted = 0;
             bool isWastedOrBusted = false;
@@ -1258,8 +1273,9 @@ namespace
             if (g_pPlayerInFocus && g_ppPlayers && g_pRadioStationRaw)
             {
                 int32_t fidx = -1;
-                uintptr_t pInfo = 0, pPed = 0, pPedInfo = 0;
+                uintptr_t pInfo = 0, pPed = 0, pPedInfo = 0, pMat = 0;
                 uint8_t vf = 0;
+                uint32_t shootFlags = 0;
                 int32_t pState = 0;
                 if (SafeRead(g_pPlayerInFocus, fidx) && fidx >= 0 && fidx < 32 &&
                     SafeRead(g_ppPlayers + fidx, pInfo) && pInfo >= 0x10000)
@@ -1270,6 +1286,20 @@ namespace
                     {
                         if (SafeRead(reinterpret_cast<const uint8_t*>(pPed + g_offInVehFlags), vf))
                             inVeh = (vf & 4) != 0;
+                        if (SafeRead(reinterpret_cast<const uint32_t*>(pPed + g_offPedShootFlags), shootFlags))
+                            isShooting = (shootFlags & 0x08000000u) != 0;
+                        if (SafeRead(reinterpret_cast<const uintptr_t*>(pPed + 0x20), pMat) && pMat >= 0x10000)
+                        {
+                            float px = 0, py = 0, pz = 0;
+                            if (SafeRead(reinterpret_cast<const float*>(pMat + 0x30), px) &&
+                                SafeRead(reinterpret_cast<const float*>(pMat + 0x34), py) &&
+                                SafeRead(reinterpret_cast<const float*>(pMat + 0x38), pz) &&
+                                std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))
+                            {
+                                playerX = px; playerY = py; playerZ = pz;
+                                hasPlayerPos = true;
+                            }
+                        }
                         if (SafeRead(reinterpret_cast<const uintptr_t*>(pPed + 0x228), pPedInfo) && pPedInfo >= 0x10000)
                         {
                             int32_t w = 0;
@@ -1468,7 +1498,16 @@ namespace
                         lingerSawInterior = (curInterior > 0.35f);
                         lingerSawInVeh = inVeh;
                         interiorExitPending = false;
-                        int capMs = (activeCue.lingerAfterEndMs > 0) ? activeCue.lingerAfterEndMs : 3600000;
+                        hasLingerOrigin = hasPlayerPos;
+                        if (hasPlayerPos)
+                        {
+                            lingerOriginX = playerX;
+                            lingerOriginY = playerY;
+                            lingerOriginZ = playerZ;
+                        }
+                        bool isDriveCue = (activeCue.lingerUntil.find("exit_vehicle") != std::string::npos);
+                        int capMs = (activeCue.lingerAfterEndMs > 0) ? activeCue.lingerAfterEndMs
+                            : (isDriveCue ? 600000 : settings.defaultLingerCapMs);
                         lingerEnd = now + std::chrono::milliseconds(capMs);
                         // Unlock PREF_MUSIC_VOLUME immediately on linger so car radio wheel works 100% natively
                         RestoreGameMusicImmediate();
@@ -1558,6 +1597,8 @@ namespace
                     lingerEnd += pauseDur;
                     lingerStart += pauseDur;
                     interiorExitSince += pauseDur;
+                    escLastCombatTime += pauseDur;
+                    escWantedClearTime += pauseDur;
                     fadeOutEnd += pauseDur;
                 }
                 if (g_soundLoaded && (cuePlaying || lingering))
@@ -1820,6 +1861,11 @@ namespace
                         triggerFired = true;
                         triggerReason = "WANTED (" + std::to_string(curWanted) + "*)";
                     }
+                    else if (trig.find("combat") != std::string::npos && isShooting)
+                    {
+                        triggerFired = true;
+                        triggerReason = "COMBAT";
+                    }
                     else if (trig.find("exit_interior") != std::string::npos && interiorExitPending &&
                              std::chrono::duration_cast<std::chrono::milliseconds>(now - interiorExitSince).count() >= 2500)
                     {
@@ -1838,14 +1884,27 @@ namespace
                     }
                 }
 
-                if (triggerFired || (trig.empty() && now >= lingerEnd) || (!trig.empty() && activeCue.lingerAfterEndMs > 0 && now >= lingerEnd))
+                // Universal Spatial Zone Guard: aftermath cues auto-resolve if player leaves the scene area
+                if (!triggerFired && activeCue.maxLingerDistance > 1.0f && hasLingerOrigin && hasPlayerPos && lingerElapsedMs >= 3000)
+                {
+                    float dx = playerX - lingerOriginX;
+                    float dy = playerY - lingerOriginY;
+                    float dist = std::sqrt(dx * dx + dy * dy);
+                    if (dist >= activeCue.maxLingerDistance)
+                    {
+                        triggerFired = true;
+                        triggerReason = "LEFT_AREA (" + std::to_string(static_cast<int>(dist)) + "m)";
+                    }
+                }
+
+                if (triggerFired || now >= lingerEnd)
                 {
                     lingering = false;
                     interiorExitPending = false;
-                    bool isWantedTrig = (triggerReason.rfind("WANTED", 0) == 0);
-                    if (isWantedTrig && !activeCue.escalationTrack.empty())
+                    bool isActionTrig = (triggerReason.rfind("WANTED", 0) == 0) || (triggerReason == "COMBAT");
+                    if (isActionTrig && !activeCue.escalationTrack.empty())
                     {
-                        // Mission-exclusive Heist/Combat Escalation Score (stays in Priority 1 until police are escaped)
+                        // Mission-exclusive Heist/Combat Escalation Score (stays in Priority 1 until combat & police clear)
                         CueConfig escCue = activeCue;
                         escCue.trackPath = activeCue.escalationTrack;
                         escCue.trackStartMs = activeCue.escalationStartMs;
@@ -1864,10 +1923,13 @@ namespace
                         cuePlaying = StartCueTrack(activeCue, effMaster, false);
                         escalated = cuePlaying;
                         escWantedClearing = false;
+                        escSawWanted = (curWanted >= 1);
+                        escLastCombatTime = now;
                         LogLine("MISSION ESCALATION [" + triggerReason + "] -> " + activeCue.trackPath + " (startMs=" + std::to_string(activeCue.trackStartMs) + ")");
                     }
                     else
                     {
+                        bool isWantedTrig = (triggerReason.rfind("WANTED", 0) == 0);
                         bool wantOutro = !isWastedOrBusted && !isWantedTrig;
                         if (wantOutro && TryStartOutroResolve(activeCue, settings, now))
                         {
@@ -1887,9 +1949,12 @@ namespace
                 }
             }
 
-            // Monitor Mission Escalation (keeps mission combat score active until police are escaped or Wasted)
+            // Monitor Mission Escalation (tracks BOTH wanted stars AND scripted gunfights with 0 stars!)
             if (escalated && !shouldPause)
             {
+                if (curWanted >= 1) escSawWanted = true;
+                if (curWanted >= 1 || isShooting) escLastCombatTime = now;
+
                 if (isWastedOrBusted)
                 {
                     escalated = false;
@@ -1902,31 +1967,24 @@ namespace
                 }
                 else if (curWanted == 0)
                 {
-                    if (!escWantedClearing)
-                    {
-                        escWantedClearing = true;
-                        escWantedClearTime = now;
-                    }
-                    else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - escWantedClearTime).count() >= 1800)
+                    auto quietMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - escLastCombatTime).count();
+                    int neededQuietMs = escSawWanted ? 1800 : settings.combatClearDelayMs;
+                    if (quietMs >= neededQuietMs)
                     {
                         escalated = false;
                         escWantedClearing = false;
                         if (TryStartOutroResolve(activeCue, settings, now))
                         {
-                            LogLine("MISSION ESCALATION [ESCAPED] -> REAL TRACK OUTRO");
+                            LogLine("MISSION ESCALATION [ESCAPED/CLEAR] -> REAL TRACK OUTRO");
                         }
                         else
                         {
                             FadeOutCurrent(4000);
                             fadingOut = true;
                             fadeOutEnd = now + std::chrono::milliseconds(4100);
-                            LogLine("MISSION ESCALATION [ESCAPED] -> FADE OUT (4000ms)");
+                            LogLine("MISSION ESCALATION [ESCAPED/CLEAR] -> FADE OUT (4000ms)");
                         }
                     }
-                }
-                else
-                {
-                    escWantedClearing = false;
                 }
             }
 
@@ -2023,7 +2081,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 3.0 loaded");
+        LogLine("CutsceneScoreIV 3.1 loaded");
         LoadConfig();
 
         g_running.store(true);
