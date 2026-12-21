@@ -67,6 +67,9 @@ namespace
         bool skipLingerOnShortScene = true;
         bool muteGameMusic = true;          // mutes GTA IV radio/music while CutsceneScore plays
         bool scaleByGameMusicVolume = true; // scales MasterVolume by GTA IV's Music Volume slider (0..10)
+        float dialogueVolumeMult = 0.58f;   // subtle atmosphere behind voices during active cutscenes
+        float dialogueLowPassHz = 2400.0f;  // warm vocal-pocket LPF during cutscenes (opens in gameplay linger)
+        float lingerLowPassHz = 4800.0f;    // recessed in-game mix ceiling during gameplay linger
         int shortSceneThresholdMs = 3500;
         int reloadKey = VK_F9;
         int toggleKey = VK_F10;
@@ -329,6 +332,9 @@ namespace
             if (s.count("skiplingeronshortscene")) newSettings.skipLingerOnShortScene = ParseBool(s["skiplingeronshortscene"], true);
             if (s.count("mutegamemusic")) newSettings.muteGameMusic = ParseBool(s["mutegamemusic"], true);
             if (s.count("scalebygamemusicvolume")) newSettings.scaleByGameMusicVolume = ParseBool(s["scalebygamemusicvolume"], true);
+            if (s.count("dialoguevolumemult")) newSettings.dialogueVolumeMult = std::clamp(std::strtof(s["dialoguevolumemult"].c_str(), nullptr), 0.15f, 1.0f);
+            if (s.count("dialoguelowpasshz")) newSettings.dialogueLowPassHz = std::clamp(std::strtof(s["dialoguelowpasshz"].c_str(), nullptr), 600.0f, 18000.0f);
+            if (s.count("lingerlowpasshz")) newSettings.lingerLowPassHz = std::clamp(std::strtof(s["lingerlowpasshz"].c_str(), nullptr), 1200.0f, 18000.0f);
             if (s.count("shortscenethresholdms")) newSettings.shortSceneThresholdMs = std::clamp(std::atoi(s["shortscenethresholdms"].c_str()), 500, 15000);
             if (s.count("pollms")) newSettings.pollMs = std::clamp(std::atoi(s["pollms"].c_str()), 16, 200);
         }
@@ -1276,6 +1282,12 @@ namespace
                             g_targetGameMusicVol = -1;
                         }
                     }
+                    // Prevent ESC Music Volume 0->9 toggle from waking car radio and tripping radio override
+                    if (lingering && inVeh && !g_userOverrodeRadio && settings.muteGameMusic && activeCue.muteGameMusic)
+                    {
+                        TurnOffCarRadioOnce();
+                        g_radioGraceUntil = now + std::chrono::milliseconds(1400);
+                    }
                 }
                 wasMenuActive = menuActive;
             }
@@ -1317,14 +1329,39 @@ namespace
                 }
             }
 
-            // Smooth software Ease-In (smoothstep: 3p^2 - 2p^3)
+            // Slow-bloom cinema Ease-In (imperceptible whisper start -> gradual bloom)
+            float dialogueScale = isActive ? settings.dialogueVolumeMult : 1.0f;
+            float liveTargetVol = std::clamp(activeCue.volume * GetEffectiveMasterVolume(settings) * dialogueScale, 0.0f, 1.0f);
+
             if (g_fadeInActive && !shouldPause && !g_fadeOutActive)
             {
                 auto el = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_fadeInStart).count();
                 float p = (g_fadeInDurationMs > 0) ? std::clamp(static_cast<float>(el) / static_cast<float>(g_fadeInDurationMs), 0.0f, 1.0f) : 1.0f;
-                float eased = p * p * (3.0f - 2.0f * p);
-                SetVoiceVol(g_activeVoice, g_fadeInTargetVol * eased);
+                // Cubic + smoothstep blend: first 40% stays ultra-subtle so player notices music only after it has bloomed
+                float smooth = p * p * (3.0f - 2.0f * p);
+                float eased = 0.55f * (p * p * p) + 0.45f * smooth;
+                SetVoiceVol(g_activeVoice, liveTargetVol * eased);
                 if (p >= 1.0f) g_fadeInActive = false;
+            }
+            else if (cuePlaying && !shouldPause && !g_fadeOutActive && !g_xfadeActive && g_soundLoaded && activeCue.keyframes.empty())
+            {
+                // Continuously sync live volume to GTA IV Music Volume slider & cutscene/linger dialogue duck
+                float nextV = g_voiceVol[g_activeVoice] + (liveTargetVol - g_voiceVol[g_activeVoice]) * 0.08f;
+                SetVoiceVol(g_activeVoice, nextV);
+            }
+
+            // Dynamic vocal-pocket LPF: warm behind cutscene dialogue, gently opens during gameplay linger
+            if (g_lpfReady && cuePlaying && !shouldPause && !g_fadeOutActive)
+            {
+                float cueCap = (activeCue.lowPassHz >= 200.0f) ? activeCue.lowPassHz : settings.lingerLowPassHz;
+                float targetCut = isActive ? std::min(cueCap, settings.dialogueLowPassHz) : cueCap;
+                if (std::fabs(targetCut - g_lpfCurrentCutoff) > 35.0f)
+                {
+                    g_lpfCurrentCutoff += (targetCut - g_lpfCurrentCutoff) * 0.08f;
+                    ma_lpf_config lc = ma_lpf_config_init(ma_format_f32, ma_engine_get_channels(&g_engine),
+                        ma_engine_get_sample_rate(&g_engine), static_cast<double>(g_lpfCurrentCutoff), 2);
+                    ma_lpf_node_reinit(&lc, &g_lpfNode);
+                }
             }
 
             // Smooth software Ease-Out + Cinematic Resolution Tail (warm LPF close so music dissolves naturally)
@@ -1575,7 +1612,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 2.22 loaded");
+        LogLine("CutsceneScoreIV 2.23 loaded");
         LoadConfig();
 
         g_running.store(true);
