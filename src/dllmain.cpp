@@ -975,6 +975,7 @@ namespace
         bool lingerSawInterior = false;
         bool lingerSawInVeh = false;
         clock::time_point lingerStart{};
+        clock::time_point pausedAt{};
 
         while (g_running.load())
         {
@@ -1282,6 +1283,20 @@ namespace
             // Pause / resume sync (ESC menu, Alt+Tab, Windows key, F10 mute)
             if (shouldPause != wasPaused)
             {
+                if (shouldPause)
+                {
+                    pausedAt = now;
+                }
+                else
+                {
+                    auto pauseDur = now - pausedAt;
+                    g_fadeInStart += pauseDur;
+                    g_fadeOutStart += pauseDur;
+                    g_xfadeStart += pauseDur;
+                    lingerEnd += pauseDur;
+                    lingerStart += pauseDur;
+                    fadeOutEnd += pauseDur;
+                }
                 if (g_soundLoaded && (cuePlaying || lingering))
                     PauseAllVoices(shouldPause);
                 wasPaused = shouldPause;
@@ -1548,7 +1563,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 2.20 loaded");
+        LogLine("CutsceneScoreIV 2.21 loaded");
         LoadConfig();
 
         g_running.store(true);
