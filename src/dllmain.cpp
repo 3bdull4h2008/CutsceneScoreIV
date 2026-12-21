@@ -1128,6 +1128,7 @@ namespace
         bool lingerSawInVeh = false;
         bool interiorExitPending = false;
         bool wasScriptedConv = false;
+        bool handoffToWanted = false;
         clock::time_point interiorExitSince{};
         clock::time_point lingerStart{};
         clock::time_point pausedAt{};
@@ -1319,21 +1320,30 @@ namespace
                     LogLine("CUTSCENE END: \"" + activeName + "\" duration=" + std::to_string(durMs) + "ms");
                 }
 
-                // Stop previous sound cleanly on new cutscene
+                // Smoothly retire previous sound on new cutscene (NEVER hard-cut!)
                 if (g_soundLoaded)
                 {
-                    UnloadSound();
                     lingering = false;
-                    fadingOut = false;
-                    cuePlaying = false;
+                    interiorExitPending = false;
+                    handoffToWanted = false;
+                    if (!g_outroActive && !fadingOut)
+                    {
+                        FadeOutCurrent(2200);
+                        fadingOut = true;
+                        fadeOutEnd = now + std::chrono::milliseconds(2250);
+                        LogLine("NEW CUTSCENE -> Smoothly fading out previous cue (2200ms)");
+                    }
                 }
 
                 activeName = curName;
                 sceneStart = now;
                 cuePending = false;
-                cuePlaying = false;
-                lingering = false;
-                fadingOut = false;
+                if (!g_soundLoaded)
+                {
+                    cuePlaying = false;
+                    lingering = false;
+                    fadingOut = false;
+                }
 
                 if (settings.logCutscenes)
                     LogLine("CUTSCENE START: \"" + activeName + "\" (state=" + std::to_string(state) + ")");
@@ -1389,7 +1399,7 @@ namespace
                     cuePending = false;
                 }
 
-                if (cuePlaying && g_soundLoaded)
+                if (cuePlaying && g_soundLoaded && !g_outroActive && !fadingOut)
                 {
                     if (hasGameplayBridge)
                     {
@@ -1408,9 +1418,9 @@ namespace
                     }
                     else if (likelySkipped)
                     {
-                        FadeOutCurrent(400);
+                        FadeOutCurrent(900);
                         fadingOut = true;
-                        fadeOutEnd = now + std::chrono::milliseconds(500);
+                        fadeOutEnd = now + std::chrono::milliseconds(950);
                     }
                     else
                     {
@@ -1526,7 +1536,7 @@ namespace
                 SetVoiceVol(g_activeVoice, liveTargetVol * eased);
                 if (p >= 1.0f) g_fadeInActive = false;
             }
-            else if (cuePlaying && !shouldPause && !g_fadeOutActive && !g_xfadeActive && g_soundLoaded && activeCue.keyframes.empty())
+            else if (cuePlaying && !shouldPause && !g_fadeOutActive && !g_xfadeActive && !g_outroActive && g_soundLoaded && activeCue.keyframes.empty())
             {
                 // Continuously sync live volume to GTA IV Music Volume slider & cutscene/linger dialogue duck
                 float nextV = g_voiceVol[g_activeVoice] + (liveTargetVol - g_voiceVol[g_activeVoice]) * 0.08f;
@@ -1636,7 +1646,7 @@ namespace
             }
 
             // Ultra-gradual full-cue Pitch Ramp (Pitch -> EndPitch smoothly across the entire scene)
-            if (settings.enabled && cuePlaying && !shouldPause && g_soundLoaded && activeCue.endPitch > 0.0f)
+            if (settings.enabled && cuePlaying && !fadingOut && !g_outroActive && !shouldPause && g_soundLoaded && activeCue.endPitch > 0.0f)
             {
                 auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
                 float timePassedSec = 0.0f;
@@ -1746,14 +1756,16 @@ namespace
                 {
                     lingering = false;
                     interiorExitPending = false;
-                    bool wantOutro = !isWastedOrBusted && (triggerReason.rfind("WANTED", 0) != 0);
+                    bool isWantedTrig = (triggerReason.rfind("WANTED", 0) == 0);
+                    bool wantOutro = !isWastedOrBusted && !isWantedTrig;
                     if (wantOutro && TryStartOutroResolve(activeCue, settings, now))
                     {
                         LogLine("LINGER TRIGGER [" + (triggerFired ? triggerReason : std::string("TIMEOUT")) + "] -> TRACK OUTRO");
                     }
                     else
                     {
-                        int outMs = isWastedOrBusted ? 1200 : activeCue.fadeOutMs;
+                        if (isWantedTrig) handoffToWanted = true;
+                        int outMs = isWastedOrBusted ? 1200 : (isWantedTrig ? 2200 : activeCue.fadeOutMs);
                         FadeOutCurrent(outMs);
                         fadingOut = true;
                         fadeOutEnd = now + std::chrono::milliseconds(outMs + 100);
@@ -1795,18 +1807,22 @@ namespace
             {
                 UnloadSound();
                 fadingOut = false;
+                handoffToWanted = false;
                 cuePlaying = false;
             }
-            else if (cuePlaying && !lingering && !fadingOut && !shouldPause && g_soundLoaded && !activeCue.loop && ma_sound_at_end(&g_sound))
+            else if (cuePlaying && !lingering && !fadingOut && !g_outroActive && !shouldPause && g_soundLoaded && !activeCue.loop && ma_sound_at_end(&g_sound))
             {
                 UnloadSound();
+                handoffToWanted = false;
                 cuePlaying = false;
             }
 
             // Publish CutsceneScoreIV state to shared coordination memory (Priority 1)
+            // Release immediately on WANTED handoff so LibertyLiveAudio action music crossfades in seamlessly
             if (auto* cd = g_coord.Data())
             {
-                InterlockedExchange(&cd->cutsceneActive, (isActive || cuePlaying || lingering || fadingOut) ? 1 : 0);
+                bool holdPriority1 = !handoffToWanted && (isActive || cuePlaying || lingering || fadingOut);
+                InterlockedExchange(&cd->cutsceneActive, holdPriority1 ? 1 : 0);
                 InterlockedExchange(&cd->cutsceneHeartbeat, static_cast<LONG>(GetTickCount()));
             }
 
@@ -1851,7 +1867,7 @@ namespace
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("CutsceneScoreIV 2.24 loaded");
+        LogLine("CutsceneScoreIV 2.25 loaded");
         LoadConfig();
 
         g_running.store(true);
