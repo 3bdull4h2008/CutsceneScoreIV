@@ -37,24 +37,24 @@ namespace
         std::string trackPath;    // relative to plugin dir or absolute
         float volume = 0.18f;
         int delayMs = 0;          // alias for InPointMs
-        int outPointMs = 0;       // 0 = play until end; >0 = fade out at this exact cutscene time!
-        int trackStartMs = 0;     // seek inside track before playing!
+        int outPointMs = 0;       // 0 = play until end; >0 = fade out at this exact cutscene time
+        int trackStartMs = 0;     // seek inside track before playing
         int fadeInMs = 2500;
         int fadeOutMs = 3500;
         int lingerAfterEndMs = 0;
         std::string lingerUntil;  // Event-driven trigger: "wanted", "next_cutscene", "exit_interior", "enter_vehicle", "exit_vehicle"
         float lowPassHz = 0.0f;   // 0 = disabled, e.g. 2800 = warm bed behind voice
         float resolveLowPassHz = 800.0f; // 0 = disabled; >0 = warm LPF close target during FadeOut
-        float pitch = 1.0f;       // 0.65..1.25 (slower = deeper emotion, faster = adrenaline build!)
-        float endPitch = 0.0f;    // 0 = steady pitch; >0 = ultra-gradual smooth ramp across the ENTIRE cue!
+        float pitch = 1.0f;       // 0.65..1.25 (slower = deeper emotion, faster = adrenaline build)
+        float endPitch = 0.0f;    // 0 = steady pitch; >0 = ultra-gradual smooth ramp across the ENTIRE cue
         int pitchRampMs = 0;      // 0 = auto (OutPointMs - InPointMs, or 25000ms default)
-        bool playOnSkip = true;   // if cue has LingerUntil/LingerAfterEndMs, still start into linger on skip!
+        bool playOnSkip = true;   // if cue has LingerUntil/LingerAfterEndMs, still start into linger on skip
         bool loop = false;
         bool muteGameMusic = true; // default: ease down GTA IV radio/music during cue
         int loopStartMs = 0;      // where crossfade loop jumps back to (ms)
-        int loopEndMs = 0;        // 0 = auto-computed by AutoLoopSeam!
-        int loopCrossfadeMs = 0;  // e.g. 3500 = 3.5s equal-power dual-voice crossfade!
-        bool autoLoopSeam = true; // dynamically finds best rhythmic seam in C++!
+        int loopEndMs = 0;        // 0 = auto-computed by AutoLoopSeam
+        int loopCrossfadeMs = 0;  // e.g. 3500 = 3.5s equal-power dual-voice crossfade
+        bool autoLoopSeam = true; // dynamically finds best rhythmic seam in C++
         std::vector<VolumeKeyframe> keyframes; // optional breathing/swell keyframes (timeMs:vol)
     };
 
@@ -65,8 +65,8 @@ namespace
         bool logCutscenes = true;
         bool pauseOnFocusLoss = true;
         bool skipLingerOnShortScene = true;
-        bool muteGameMusic = true;          // mutes GTA IV radio/music while CutsceneScore plays!
-        bool scaleByGameMusicVolume = true; // scales MasterVolume by GTA IV's Music Volume slider (0..10)!
+        bool muteGameMusic = true;          // mutes GTA IV radio/music while CutsceneScore plays
+        bool scaleByGameMusicVolume = true; // scales MasterVolume by GTA IV's Music Volume slider (0..10)
         int shortSceneThresholdMs = 3500;
         int reloadKey = VK_F9;
         int toggleKey = VK_F10;
@@ -111,7 +111,7 @@ namespace
         __try { *pRetune = 255; } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
-    // Unified volume state (NEVER mixes ma_sound_set_volume with ma_sound_set_fade_in_milliseconds!)
+    // Unified volume state (NEVER mixes ma_sound_set_volume with ma_sound_set_fade_in_milliseconds)
     float g_voiceVol[2] = { 0.0f, 0.0f };
     bool g_fadeInActive = false;
     std::chrono::steady_clock::time_point g_fadeInStart{};
@@ -130,7 +130,7 @@ namespace
     bool g_engineReady = false;
     ma_sound g_sound{};
     bool g_soundLoaded = false;
-    ma_sound g_soundB{};          // secondary voice for seamless crossfade looping!
+    ma_sound g_soundB{};          // secondary voice for seamless crossfade looping
     bool g_soundBLoaded = false;
     int g_activeVoice = 0;        // 0 = g_sound, 1 = g_soundB
     bool g_xfadeActive = false;
@@ -480,7 +480,7 @@ namespace
     }
 
     // Dynamically analyzes any audio file (MP3/WAV/FLAC) in memory to find the most seamless
-    // rhythmic & loudness-matched crossfade loop endpoint (no hardcoded timestamps needed!).
+    // rhythmic & loudness-matched crossfade loop endpoint (no hardcoded timestamps needed).
     int ComputeAutoLoopEndMs(const std::string& path, int loopStartMs, int xfadeMs)
     {
         std::string cacheKey = path + "|" + std::to_string(loopStartMs) + "|" + std::to_string(xfadeMs);
@@ -575,7 +575,7 @@ namespace
         if (s.scaleByGameMusicVolume && g_pMusicVolumePref)
         {
             int32_t gameVol = -1;
-            // Always use saved user volume while muted OR while easing back up (or if LibertyLiveAudio is muting)!
+            // Always use saved user volume while muted OR while easing back up (or if LibertyLiveAudio is muting)
             if ((g_gameMusicMutedByUs || g_targetGameMusicVol >= 0) && g_savedGameMusicVol >= 0)
                 gameVol = g_savedGameMusicVol;
             else if (g_coord.IsLiveMutingRadio() && g_coord.GetSharedSavedMusicVol() >= 0)
@@ -595,7 +595,7 @@ namespace
         if (!SafeRead(g_pMusicVolumePref, cur)) return;
         if (mute)
         {
-            // Never overwrite g_savedGameMusicVol if a ramp/mute is already active!
+            // Never overwrite g_savedGameMusicVol if a ramp/mute is already active
             if (!g_gameMusicMutedByUs && g_targetGameMusicVol < 0)
             {
                 int32_t sharedSaved = g_coord.GetSharedSavedMusicVol();
@@ -605,7 +605,7 @@ namespace
                 }
                 else
                 {
-                    if (cur <= 0) return; // User already has game music at 0 — don't touch it!
+                    if (cur <= 0) return; // User already has game music at 0 - don't touch it
                     g_savedGameMusicVol = cur;
                 }
             }
@@ -686,7 +686,7 @@ namespace
             return;
         }
         auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastRadioStep).count();
-        if (dt >= 180) // smooth ~1.6s ramp across 0..9 ticks!
+        if (dt >= 180) // smooth ~1.6s ramp across 0..9 ticks
         {
             g_lastRadioStep = now;
             if (cur > g_targetGameMusicVol) SafeWrite(g_pMusicVolumePref, cur - 1);
@@ -754,7 +754,7 @@ namespace
             }
         }
 
-        // Always attach dynamic warmth low-pass filter so every cue gets a cinematic LPF close on resolution!
+        // Always attach dynamic warmth low-pass filter so every cue gets a cinematic LPF close on resolution
         double initCut = (cue.lowPassHz >= 200.0f && cue.lowPassHz <= 18000.0f) ? static_cast<double>(cue.lowPassHz) : 18000.0;
         if (!g_lpfReady)
         {
@@ -779,7 +779,7 @@ namespace
                 ma_node_attach_output_bus(&g_soundB, 0, &g_lpfNode, 0);
         }
 
-        // Seek inside track safely (clamped to track length against bad INI TrackStartMs!)
+        // Seek inside track safely (clamped to track length against bad INI TrackStartMs)
         if (cue.trackStartMs > 0)
         {
             ma_uint32 sr = ma_engine_get_sample_rate(&g_engine);
@@ -881,7 +881,7 @@ namespace
         if (ma_engine_init(nullptr, &g_engine) == MA_SUCCESS)
         {
             g_engineReady = true;
-            LogLine("Audio engine initialized (miniaudio).");
+            LogLine("miniaudio initialized");
         }
         else
         {
@@ -1007,7 +1007,7 @@ namespace
                     if (mutedByUser)
                     {
                         PauseAllVoices(true);
-                        SetGameMusicMuted(false); // let radio ease back up when user mutes our mod!
+                        SetGameMusicMuted(false); // let radio ease back up when user mutes our mod
                     }
                     else if (!wasPaused)
                     {
@@ -1026,7 +1026,7 @@ namespace
             uint8_t loadFlag = 0;
             bool isLoading = SafeRead(g_pLoadscreenShown, loadFlag) && (loadFlag != 0);
 
-            // Cleanly cancel any active linger/cue if player loads a savegame / hits loading screen!
+            // Cleanly cancel any active linger/cue if player loads a savegame / hits loading screen
             if (isLoading && (lingering || cuePlaying || fadingOut || cuePending))
             {
                 LogLine("LOADING SCREEN DETECTED -> Cleanly stopping active cue/linger.");
@@ -1039,9 +1039,9 @@ namespace
             }
 
             // GTA V-style Smart Car Radio during post-cutscene linger:
-            // Keep PREF_MUSIC_VOLUME unlocked so mouse/keyboard/controller radio wheel ALWAYS works!
+            // Keep PREF_MUSIC_VOLUME unlocked so mouse/keyboard/controller radio wheel ALWAYS works
             // On entering a car during linger, retune car radio to OFF (255) once so tension plays;
-            // if the player manually tunes ANY station -> yield score; turn radio OFF / exit -> resume!
+            // if the player manually tunes ANY station -> yield score; turn radio OFF / exit -> resume
             bool inVeh = false;
             int32_t rawStation = 0x18;
             int32_t curWanted = 0;
@@ -1176,7 +1176,7 @@ namespace
                     }
                 }
             }
-            // Detect cutscene end (normal end OR skip!)
+            // Detect cutscene end (normal end OR skip)
             else if (!isActive && wasActive)
             {
                 auto durMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
@@ -1186,12 +1186,12 @@ namespace
                     LogLine("CUTSCENE END: \"" + activeName + "\" duration=" + std::to_string(durMs) + "ms" + (likelySkipped ? " (short/skipped)" : ""));
 
                 // If the player skipped a cutscene that bridges into gameplay (PlayOnSkip=1),
-                // start the gameplay score immediately and enter LingerUntil instead of dropping it!
+                // start the gameplay score immediately and enter LingerUntil instead of dropping it
                 if (cuePending && hasGameplayBridge && activeCue.playOnSkip && settings.enabled && !isLoading && !isWastedOrBusted)
                 {
                     cuePending = false;
                     float effMaster = GetEffectiveMasterVolume(settings);
-                    // Pass muteRadio=false because we are entering gameplay linger (keep radio wheel unlocked!)
+                    // Pass muteRadio=false because we are entering gameplay linger (keep radio wheel unlocked)
                     cuePlaying = StartCueTrack(activeCue, effMaster, false);
                     if (cuePlaying)
                     {
@@ -1218,7 +1218,7 @@ namespace
                         lingerSawInVeh = inVeh;
                         int capMs = (activeCue.lingerAfterEndMs > 0) ? activeCue.lingerAfterEndMs : 3600000;
                         lingerEnd = now + std::chrono::milliseconds(capMs);
-                        // Unlock PREF_MUSIC_VOLUME immediately on linger so car radio wheel works 100% natively!
+                        // Unlock PREF_MUSIC_VOLUME immediately on linger so car radio wheel works 100% natively
                         RestoreGameMusicImmediate();
                         SetGameMusicMuted(false);
                         LogLine("LINGER START: trigger=\"" + (activeCue.lingerUntil.empty() ? "timer" : activeCue.lingerUntil) +
@@ -1241,7 +1241,7 @@ namespace
             }
 
             // Pause Menu protection: IMMEDIATELY restore real PREF_MUSIC_VOLUME when ESC menu opens
-            // so GTA IV NEVER saves 0 to settings.cfg, and pick up any manual slider change on resume!
+            // so GTA IV NEVER saves 0 to settings.cfg, and pick up any manual slider change on resume
             if (menuActive != wasMenuActive)
             {
                 if (menuActive)
@@ -1251,7 +1251,7 @@ namespace
                 }
                 else
                 {
-                    // Player closed Pause Menu: read any new Music Volume they may have set!
+                    // Player closed Pause Menu: read any new Music Volume they may have set
                     int32_t newPref = -1;
                     if (g_pMusicVolumePref && SafeRead(g_pMusicVolumePref, newPref) && newPref >= 0 && newPref <= 10)
                     {
@@ -1312,7 +1312,7 @@ namespace
                 if (p >= 1.0f) g_fadeInActive = false;
             }
 
-            // Smooth software Ease-Out + Cinematic Resolution Tail (warm LPF close so music dissolves naturally!)
+            // Smooth software Ease-Out + Cinematic Resolution Tail (warm LPF close so music dissolves naturally)
             if (g_fadeOutActive && !shouldPause)
             {
                 auto el = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_fadeOutStart).count();
@@ -1337,11 +1337,11 @@ namespace
                 if (p >= 1.0f) g_fadeOutActive = false;
             }
 
-            // Smooth gradual ease-in / ease-out for GTA IV's own radio/music volume (paused while ESC menu open!)
+            // Smooth gradual ease-in / ease-out for GTA IV's own radio/music volume (paused while ESC menu open)
             if (!menuActive)
                 UpdateGameMusicEase(now, false);
 
-            // Update active equal-power cosine crossfade (cos^2 + sin^2 = 1 -> zero volume dip!)
+            // Update active equal-power cosine crossfade (cos^2 + sin^2 = 1 -> zero volume dip)
             if (g_xfadeActive && !shouldPause && !fadingOut)
             {
                 auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_xfadeStart).count();
@@ -1357,7 +1357,7 @@ namespace
                 }
             }
 
-            // Dual-voice Seamless Equal-Power Crossfade Loop (with dynamic AutoLoopSeam!)
+            // Dual-voice Seamless Equal-Power Crossfade Loop (with dynamic AutoLoopSeam)
             if (settings.enabled && cuePlaying && !fadingOut && !shouldPause && !g_xfadeActive && g_soundBLoaded && activeCue.loop && activeCue.loopCrossfadeMs > 0)
             {
                 if (ma_sound* cur = ActiveSound())
@@ -1400,7 +1400,7 @@ namespace
                 }
             }
 
-            // Ultra-gradual full-cue Pitch Ramp (Pitch -> EndPitch smoothly across the entire scene!)
+            // Ultra-gradual full-cue Pitch Ramp (Pitch -> EndPitch smoothly across the entire scene)
             if (settings.enabled && cuePlaying && !shouldPause && g_soundLoaded && activeCue.endPitch > 0.0f)
             {
                 auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
@@ -1418,7 +1418,7 @@ namespace
                 if (g_soundBLoaded) ma_sound_set_pitch(&g_soundB, curP);
             }
 
-            // Smooth VolumeKeyframes automation (breathing swell during silent pauses!)
+            // Smooth VolumeKeyframes automation (breathing swell during silent pauses)
             if (settings.enabled && isActive && cuePlaying && !fadingOut && !lingering && !shouldPause && g_soundLoaded && !activeCue.keyframes.empty())
             {
                 auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
@@ -1432,7 +1432,7 @@ namespace
                 }
             }
 
-            // Trigger OutPointMs fade-out (only if OutPointMs > delayMs to guard bad INI!)
+            // Trigger OutPointMs fade-out (only if OutPointMs > delayMs to guard bad INI)
             if (settings.enabled && isActive && cuePlaying && !fadingOut && !shouldPause && activeCue.outPointMs > activeCue.delayMs)
             {
                 auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sceneStart).count();
@@ -1448,7 +1448,7 @@ namespace
                 }
             }
 
-            // Handle event-driven LingerUntil triggers (wanted, exit_interior, enter_vehicle, exit_vehicle, next_cutscene, Wasted!)
+            // Handle event-driven LingerUntil triggers (wanted, exit_interior, enter_vehicle, exit_vehicle, next_cutscene, Wasted)
             if (lingering && !shouldPause)
             {
                 auto lingerElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lingerStart).count();
@@ -1512,7 +1512,7 @@ namespace
                 cuePlaying = false;
             }
 
-            // Publish CutsceneScoreIV state to shared coordination memory (Priority 1!)
+            // Publish CutsceneScoreIV state to shared coordination memory (Priority 1)
             if (auto* cd = g_coord.Data())
             {
                 InterlockedExchange(&cd->cutsceneActive, (isActive || cuePlaying || lingering || fadingOut) ? 1 : 0);
@@ -1524,7 +1524,7 @@ namespace
         }
 
         UnloadSound();
-        UpdateGameMusicEase(std::chrono::steady_clock::now(), true); // restore radio immediately on game exit!
+        UpdateGameMusicEase(std::chrono::steady_clock::now(), true); // restore radio immediately on game exit
         if (g_engineReady)
         {
             ma_engine_uninit(&g_engine);
@@ -1548,7 +1548,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_logPath = g_baseDir + "\\CutsceneScoreIV.log";
 
         g_coord.Init();
-        LogLine("=== CutsceneScoreIV v2.19 loaded (Zero-FPS-Impact + Loader-Lock Safe + Hardened) ===");
+        LogLine("CutsceneScoreIV 2.20 loaded");
         LoadConfig();
 
         g_running.store(true);
@@ -1563,14 +1563,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
         RestoreGameMusicImmediate();
         g_running.store(false);
-        // Never join() under Windows loader lock during process termination (lpReserved != nullptr)!
+        // Never join() under Windows loader lock during process termination (lpReserved = nullptr)
         if (lpReserved == nullptr && g_worker.joinable())
             g_worker.join();
         else if (g_worker.joinable())
             g_worker.detach();
         RestoreGameMusicImmediate();
         g_coord.Shutdown();
-        LogLine("=== CutsceneScoreIV unloaded ===");
+        LogLine("CutsceneScoreIV unloaded");
     }
     return TRUE;
 }
